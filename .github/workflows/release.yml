@@ -81,8 +81,14 @@ jobs:
       with:
         name: python-package-distributions
         path: dist/
+    # The Sigstore action installs its pinned dependencies into the runner's
+    # Python; pin it so a newer runner default can't break signing.
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.13"
     - name: Sign the dists with Sigstore
-      uses: sigstore/gh-action-sigstore-python@v3.0.1
+      uses: sigstore/gh-action-sigstore-python@v3.5.0
       with:
         inputs: >-
           ./dist/*.tar.gz
@@ -108,6 +114,9 @@ jobs:
 
   publish-to-testpypi:
     name: Publish Python 🐍 distribution 📦 to TestPyPI
+    # Only from release branches: the tag of the same version would upload
+    # the same files again, which TestPyPI rejects.
+    if: startsWith(github.ref, 'refs/heads/release/')
     needs:
     - build
     runs-on: ubuntu-latest
