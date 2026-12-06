@@ -4,7 +4,6 @@ import os
 import threading
 import warnings
 from ast import literal_eval
-from datetime import datetime
 from typing import Any, Dict, Optional, Tuple, Union
 
 from keycloak import KeycloakAdmin, KeycloakOpenID, KeycloakOpenIDConnection
@@ -126,8 +125,9 @@ def get_keycloak_admin(
 class _SharedConnection(KeycloakOpenIDConnection):
     """Admin connection that is safe to share between threads.
 
-    Only one thread at a time logs in or refreshes the token; the others wait
-    and then use the new token.
+    Only one thread at a time checks the token and logs in or refreshes it;
+    the others wait and then use the new token. The check itself is left to
+    python-keycloak, whose token expiry type differs between versions.
     """
 
     def __init__(self, *args, **kwargs):
@@ -135,10 +135,8 @@ class _SharedConnection(KeycloakOpenIDConnection):
         super().__init__(*args, **kwargs)
 
     def _refresh_if_required(self):
-        if datetime.now() >= self.expires_at:
-            with self._token_lock:
-                if datetime.now() >= self.expires_at:
-                    self.refresh_token()
+        with self._token_lock:
+            super()._refresh_if_required()
 
 
 _admin_clients: Dict[tuple, KeycloakAdmin] = {}
