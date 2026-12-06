@@ -133,3 +133,39 @@ def test_get_token_sub(requests_mock):
     register_mock(requests_mock)
     result = get_token_sub("123")
     assert result == "test-user-id"
+
+
+def test_keycloak_admin_is_shared(requests_mock):
+    """Calls with the same settings return the same admin client."""
+    register_mock(requests_mock)
+    first = get_keycloak_admin()
+    assert get_keycloak_admin() is first
+    with pytest.warns(UserWarning, match="KEYCLOAK_REALM_NAME"):
+        other_realm = get_keycloak_admin(realm_name="other_realm")
+    assert other_realm is not first
+
+
+def test_keycloak_admin_logs_in_once_for_parallel_requests(requests_mock):
+    """Parallel requests wait for one login instead of each logging in.
+
+    Keycloak rejects simultaneous password logins of the same user.
+    """
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    register_mock(requests_mock)
+    connection = get_keycloak_admin(realm_name=None).connection
+    connection.token = None  # not logged in yet
+    logins = []
+
+    def fake_login():
+        logins.append(threading.get_ident())
+        time.sleep(0.05)
+        connection.token = {"access_token": "abc", "expires_in": 300}
+
+    connection.refresh_token = fake_login
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda _: connection._refresh_if_required(), range(8)))
+
+    assert len(logins) == 1
