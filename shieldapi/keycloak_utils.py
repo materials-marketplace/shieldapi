@@ -1,11 +1,13 @@
 """Functions for interacting with a Keycloak-client."""
 
 import os
+import threading
 import warnings
 from ast import literal_eval
+from datetime import datetime
 from typing import Any, Dict, Optional, Tuple, Union
 
-from keycloak import KeycloakAdmin, KeycloakOpenID
+from keycloak import KeycloakAdmin, KeycloakOpenID, KeycloakOpenIDConnection
 
 from shieldapi import logger
 
@@ -71,7 +73,13 @@ def get_keycloak_admin(
     verify: Optional[bool] = None,
     use_service_account: Optional[bool] = None,
 ) -> KeycloakAdmin:
-    """Create a KeycloakAdmin instance from parameters or environment variables.
+    """Return the KeycloakAdmin for the given parameters or environment variables.
+
+    The instance is shared: calls with the same settings return the same
+    instance, which logs in once and refreshes its token when needed.
+    Creating one instance per request would log in on every request, and
+    Keycloak rejects simultaneous password logins of the same user with
+    "invalid_grant: Invalid user credentials".
 
     Kwargs:
         server_url: Keycloak server URL. Falls back to $KEYCLOAK_HOST.
@@ -88,29 +96,53 @@ def get_keycloak_admin(
     use_service_account = _get_value(
         use_service_account, "KEYCLOAK_USE_SERVICE_ACCOUNT", False, True
     )
+    settings = {
+        "server_url": _get_value(
+            server_url, "KEYCLOAK_HOST", "http://keycloak:8080/auth/"
+        )
+    }
     if use_service_account:
         logger.debug("Using Service Account for Admin authentication")
-        admin = KeycloakAdmin(
-            server_url=_get_value(
-                server_url, "KEYCLOAK_HOST", "http://keycloak:8080/auth/"
-            ),
-            client_id=_get_value(client_id, "KEYCLOAK_CLIENT_ID"),
-            client_secret_key=_get_value(client_secret, "KEYCLOAK_CLIENT_SECRET"),
-            realm_name=_get_value(realm_name, "KEYCLOAK_REALM_NAME"),
-            verify=_get_value(verify, "KEYCLOAK_VERIFY_HOST", False, True),
+        settings["client_id"] = _get_value(client_id, "KEYCLOAK_CLIENT_ID")
+        settings["client_secret_key"] = _get_value(
+            client_secret, "KEYCLOAK_CLIENT_SECRET"
         )
     else:
         logger.debug("Using Custom User Account for Admin authentication")
-        admin = KeycloakAdmin(
-            server_url=_get_value(
-                server_url, "KEYCLOAK_HOST", "http://keycloak:8080/auth/"
-            ),
-            username=_get_value(username, "KEYCLOAK_REALM_ADMIN_USER"),
-            password=_get_value(password, "KEYCLOAK_REALM_ADMIN_PASSWORD"),
-            realm_name=_get_value(realm_name, "KEYCLOAK_REALM_NAME"),
-            verify=_get_value(verify, "KEYCLOAK_VERIFY_HOST", False, True),
-        )
+        settings["username"] = _get_value(username, "KEYCLOAK_REALM_ADMIN_USER")
+        settings["password"] = _get_value(password, "KEYCLOAK_REALM_ADMIN_PASSWORD")
+    settings["realm_name"] = _get_value(realm_name, "KEYCLOAK_REALM_NAME")
+    settings["verify"] = _get_value(verify, "KEYCLOAK_VERIFY_HOST", False, True)
+
+    key = tuple(sorted(settings.items()))
+    with _admin_clients_lock:
+        admin = _admin_clients.get(key)
+        if admin is None:
+            admin = KeycloakAdmin(connection=_SharedConnection(**settings))
+            _admin_clients[key] = admin
     return admin
+
+
+class _SharedConnection(KeycloakOpenIDConnection):
+    """Admin connection that is safe to share between threads.
+
+    Only one thread at a time logs in or refreshes the token; the others wait
+    and then use the new token.
+    """
+
+    def __init__(self, *args, **kwargs):
+        self._token_lock = threading.Lock()
+        super().__init__(*args, **kwargs)
+
+    def _refresh_if_required(self):
+        if datetime.now() >= self.expires_at:
+            with self._token_lock:
+                if datetime.now() >= self.expires_at:
+                    self.refresh_token()
+
+
+_admin_clients: Dict[tuple, KeycloakAdmin] = {}
+_admin_clients_lock = threading.Lock()
 
 
 def _get_value(
